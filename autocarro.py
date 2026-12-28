@@ -1,6 +1,7 @@
 import html
 import json
 import os
+import re
 import sys
 import time
 import unicodedata
@@ -16,12 +17,17 @@ from urllib3.util.retry import Retry
 # Configuração
 # ----------------------------------------------------------------------------
 
-# Busca até o maior teto (automático); o teto do manual é aplicado no código.
-URL_BUSCA = (
+# Autocarro: busca até o maior teto (automático); o teto do manual é aplicado no código.
+URL_AUTOCARRO = (
     "https://m.autocarro.com.br/autobusca/carros"
     "?q=etios%201.5&ano_de=2013&preco_ate=60000&estado=43&sort=1"
 )
-MAX_PAGINAS = 10
+
+# Carros na Serra: busca por "etios"; páginas seguintes em /busca/etios/2, /3...
+URL_CARROSNASERRA = "https://www.carrosnaserra.com.br/busca/etios"
+BASE_CARROSNASERRA = "https://www.carrosnaserra.com.br"
+
+MAX_PAGINAS = 15
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
@@ -35,6 +41,7 @@ PRECO_MAX = {
     "AUTOMATICO": 60000,
 }
 
+ANO_MIN = 2013
 KM_MAX = 140000
 
 # Diferença em relação à FIPE para marcar como abaixo/acima.
@@ -49,6 +56,7 @@ CIDADES_PERMITIDAS = {
     "NOVO HAMBURGO",
     "CAMPO BOM",
     "VIAMAO",
+    "CAXIAS DO SUL",
 }
 
 # Códigos FIPE do Etios sedã, por versão e câmbio.
@@ -89,7 +97,7 @@ TIMEOUT_SITE = (20, 40)
 
 
 def criar_sessao():
-    """Sessão com novas tentativas: o Autocarro às vezes demora a aceitar
+    """Sessão com novas tentativas: os sites às vezes demoram a aceitar
     conexões vindas dos servidores do GitHub Actions."""
     retry = Retry(
         total=5,
@@ -118,43 +126,54 @@ def normalizar(texto):
     return "".join(c for c in texto if not unicodedata.combining(c)).upper().strip()
 
 
+def tokens(texto):
+    """'ETIOS X SEDAN 1.5 FLEX 16V 4P MEC.' -> ['ETIOS', 'X', 'SEDAN', '1', '5', ...]"""
+    return re.findall(r"[A-Z0-9]+", normalizar(texto))
+
+
 def para_int(valor):
-    """Converte '100.500', '53.900,00' ou 53900 para int. Retorna None se não der."""
+    """Converte '100.500', 'R$ 53.900,00', '129.000 km' ou 53900 para int. None se não der."""
     if valor is None:
         return None
     if isinstance(valor, (int, float)):
         return int(valor)
-    limpo = str(valor).replace("R$", "").strip()
-    limpo = limpo.split(",")[0].replace(".", "").strip()
-    return int(limpo) if limpo.isdigit() else None
+    limpo = str(valor).split(",")[0]
+    limpo = re.sub(r"[^0-9]", "", limpo)
+    return int(limpo) if limpo else None
 
 
 def km_informado(km):
-    """Anúncios usam 0, 1.000, 111.111 ou 999.999 quando não informam o km real."""
+    """Anúncios usam 0, 1.000, 99.999, 111.111 ou 999.999 quando não informam o km real."""
     if km is None or km < 5000 or km >= 900000:
         return False
     digitos = str(km)
     return not (len(digitos) >= 5 and len(set(digitos)) == 1)
 
 
-def identificar_versao(version):
+def identificar_versao(texto_versao):
     """Retorna 'XLS', 'XS' ou 'PLATINUM' se for sedã aceito; senão None."""
-    tokens = normalizar(version).split()
-    if "SEDAN" not in tokens or "PLUS" in tokens:
+    t = tokens(texto_versao)
+    if not ("SEDAN" in t or "SED" in t) or "PLUS" in t:
         return None
     for v in VERSOES_ACEITAS:
-        if v in tokens:
+        if v in t:
             return v
     return None
 
 
-def identificar_cambio(gear):
-    g = normalizar(gear)
-    if g.startswith("AUTO"):
+def identificar_cambio(texto):
+    t = tokens(texto)
+    if any(x in t for x in ("AUTOMATICO", "AUT", "AUTO")):
         return "AUTOMATICO"
-    if g.startswith("MANUAL"):
+    if any(x in t for x in ("MANUAL", "MEC", "MECANICO")):
         return "MANUAL"
     return None
+
+
+def formatar_cidade(cidade):
+    """'CAXIAS DO SUL' -> 'Caxias do Sul'."""
+    palavras = str(cidade or "").strip().lower().split()
+    return " ".join(p if p in ("do", "da", "de", "dos", "das") else p.capitalize() for p in palavras)
 
 
 def formatar_reais(valor):
@@ -245,11 +264,11 @@ def salvar_memoria(dados):
 
 
 # ----------------------------------------------------------------------------
-# Busca no Autocarro
+# Fonte 1: Autocarro (JSON do Next.js)
 # ----------------------------------------------------------------------------
 
-def baixar_pagina(pagina):
-    url = URL_BUSCA if pagina == 1 else f"{URL_BUSCA}&page={pagina}"
+def baixar_pagina_autocarro(pagina):
+    url = URL_AUTOCARRO if pagina == 1 else f"{URL_AUTOCARRO}&page={pagina}"
     response = SESSAO.get(url, timeout=TIMEOUT_SITE)
     response.raise_for_status()
 
@@ -261,9 +280,9 @@ def baixar_pagina(pagina):
     return json.loads(script_tag.string).get("props", {}).get("pageProps", {})
 
 
-def buscar_anuncios():
-    """Percorre todas as páginas e devolve (anúncios, mapa de cidades)."""
-    page_props = baixar_pagina(1)
+def buscar_autocarro():
+    """Percorre todas as páginas e devolve anúncios no formato comum."""
+    page_props = baixar_pagina_autocarro(1)
     offers = page_props.get("offers", {}) or {}
     itens = list(offers.get("items", []) or [])
     total_paginas = min(int(offers.get("pages", 1) or 1), MAX_PAGINAS)
@@ -273,59 +292,174 @@ def buscar_anuncios():
         for c in page_props["search"]["filters"]["data"]["cidades"]:
             mapa_cidades[c["id_cid"]] = c["ds_cid"]
     except (KeyError, TypeError):
-        print("Aviso: mapa de cidades indisponível.")
+        pass
 
     for pagina in range(2, total_paginas + 1):
         time.sleep(1)
         try:
-            props = baixar_pagina(pagina)
+            props = baixar_pagina_autocarro(pagina)
             itens.extend((props.get("offers", {}) or {}).get("items", []) or [])
         except Exception as e:
-            print(f"Aviso: falha na página {pagina}: {e}")
+            print(f"Aviso: Autocarro, falha na página {pagina}: {e}")
 
-    total = offers.get("total")
-    print(f"Páginas: {total_paginas} | Anúncios baixados: {len(itens)} | Total no site: {total}")
-    return itens, mapa_cidades
+    anuncios = []
+    for carro in itens:
+        try:
+            owner = carro.get("owner") or {}
+            cidade = (owner.get("address") or {}).get("city") or mapa_cidades.get(carro.get("cityId"), "")
+            link = carro.get("link") or ""
+            anuncios.append({
+                "fonte": "Autocarro",
+                "chave": str(carro.get("id", link)),  # mantém compatível com a memória antiga
+                "link": link,
+                "titulo": f"{carro.get('model', 'ETIOS')} {carro.get('version', '')}".strip(),
+                "texto_versao": carro.get("version"),
+                "texto_cambio": carro.get("gear"),
+                "cidade": str(cidade or "").strip(),
+                "preco": para_int(carro.get("price")) or para_int(carro.get("priceCurrency")),
+                "km": para_int(carro.get("km")),
+                "ano": carro.get("yearModel") or carro.get("year"),
+                "ano_fab": carro.get("yearManufacture"),
+                "vendedor": owner.get("name") or "",
+            })
+        except Exception as e:
+            print(f"Aviso: Autocarro, anúncio ignorado ({carro.get('link')}): {e}")
+
+    print(f"Autocarro: {total_paginas} página(s), {len(anuncios)} anúncio(s) (total no site: {offers.get('total')})")
+    return anuncios
 
 
-def cidade_do_anuncio(carro, mapa_cidades):
-    cidade = ((carro.get("owner") or {}).get("address") or {}).get("city")
-    if not cidade:
-        cidade = mapa_cidades.get(carro.get("cityId"), "")
-    return str(cidade or "").strip()
+# ----------------------------------------------------------------------------
+# Fonte 2: Carros na Serra (HTML)
+# ----------------------------------------------------------------------------
+
+def baixar_pagina_carrosnaserra(pagina):
+    url = URL_CARROSNASERRA if pagina == 1 else f"{URL_CARROSNASERRA}/{pagina}"
+    response = SESSAO.get(url, timeout=TIMEOUT_SITE)
+    response.raise_for_status()
+    return BeautifulSoup(response.content, "html.parser")
 
 
-def processar_carro(carro, mapa_cidades, memoria, nova_memoria):
+def ler_card_carrosnaserra(card):
+    """Extrai os dados de um <article class="veiculo-card">."""
+    a = card.select_one("a.veiculo-card__link") or card.find("a", href=True)
+    href = (a.get("href") if a else "") or ""
+
+    # href relativo: ../porto-alegre/etios-1.5-xls-sedan-.../38E97CD772
+    partes = [p for p in href.split("/") if p and p != ".."]
+    if len(partes) < 3:
+        return None
+    cidade_slug, slug, codigo = partes[-3], partes[-2], partes[-1]
+    link = f"{BASE_CARROSNASERRA}/{cidade_slug}/{slug}/{codigo}"
+
+    titulo_el = card.select_one(".veiculo-card__titulo")
+    titulo = titulo_el.get_text(" ", strip=True) if titulo_el else slug.replace("-", " ")
+
+    km, ano = None, None
+    for item in card.select(".veiculo-card__dados-item"):
+        texto = item.get_text(" ", strip=True)
+        if item.select_one(".fa-road") or "KM" in texto.upper():
+            km = para_int(texto)  # "Sem Km" vira None
+        elif item.select_one(".fa-calendar-o, .fa-calendar") or re.fullmatch(r"\d{4}", texto):
+            ano = para_int(texto)
+    if ano is None:
+        m = re.search(r"-(\d{4})$", slug)
+        ano = int(m.group(1)) if m else None
+
+    preco_el = card.select_one(".veiculo-card__preco")
+    preco = para_int(preco_el.get_text(" ", strip=True)) if preco_el else None
+
+    return {
+        "fonte": "Carros na Serra",
+        "chave": link,
+        "link": link,
+        "titulo": titulo,
+        "texto_versao": titulo,
+        "texto_cambio": titulo,
+        "cidade": cidade_slug.replace("-", " "),
+        "preco": preco,
+        "km": km,
+        "ano": ano,
+        "ano_fab": None,
+        "vendedor": "",
+    }
+
+
+def buscar_carrosnaserra():
+    anuncios, vistos = [], set()
+    pagina = 1
+    for pagina in range(1, MAX_PAGINAS + 1):
+        if pagina > 1:
+            time.sleep(1)
+        try:
+            soup = baixar_pagina_carrosnaserra(pagina)
+        except Exception as e:
+            if pagina == 1:
+                raise
+            print(f"Aviso: Carros na Serra, falha na página {pagina}: {e}")
+            break
+
+        cards = soup.select("article.veiculo-card")
+        novos = 0
+        for card in cards:
+            try:
+                anuncio = ler_card_carrosnaserra(card)
+            except Exception as e:
+                print(f"Aviso: Carros na Serra, card ignorado: {e}")
+                continue
+            if anuncio and anuncio["chave"] not in vistos:
+                vistos.add(anuncio["chave"])
+                anuncios.append(anuncio)
+                novos += 1
+
+        tem_proxima = any(a.get_text(strip=True) == "Próxima" for a in soup.find_all("a"))
+        if not cards or not novos or not tem_proxima:
+            break
+
+    print(f"Carros na Serra: {pagina} página(s), {len(anuncios)} anúncio(s)")
+    return anuncios
+
+
+FONTES = [
+    ("Autocarro", buscar_autocarro),
+    ("Carros na Serra", buscar_carrosnaserra),
+]
+
+
+# ----------------------------------------------------------------------------
+# Filtros e mensagem
+# ----------------------------------------------------------------------------
+
+def processar_anuncio(anuncio, memoria, nova_memoria):
     """Aplica os filtros. Retorna dict com a mensagem ou None se for descartado."""
-    versao = identificar_versao(carro.get("version"))
+    versao = identificar_versao(anuncio["texto_versao"])
     if not versao:
         return None
 
-    cambio = identificar_cambio(carro.get("gear"))
+    cambio = identificar_cambio(anuncio["texto_cambio"])
     if not cambio:
         return None
 
-    cidade_exibicao = cidade_do_anuncio(carro, mapa_cidades)
-    cidade = normalizar(cidade_exibicao)
+    cidade = normalizar(anuncio["cidade"])
     if cidade not in CIDADES_PERMITIDAS:
         return None
 
-    preco = para_int(carro.get("price")) or para_int(carro.get("priceCurrency"))
+    ano = anuncio["ano"]
+    if not ano or ano < ANO_MIN:
+        return None
+
+    preco = anuncio["preco"]
     if not preco or preco > PRECO_MAX[cambio]:
         return None
 
-    km = para_int(carro.get("km"))
+    km = anuncio["km"]
     tem_km = km_informado(km)
     if tem_km and km > KM_MAX:
         return None
 
-    link = carro.get("link") or ""
-    car_id = str(carro.get("id", link))
-    ano = carro.get("yearModel") or carro.get("year")
-    ano_fab = carro.get("yearManufacture")
-
     # Memória de preço (só para carros que passaram nos filtros)
-    preco_antigo = memoria.get(car_id)
+    chave = anuncio["chave"]
+    preco_antigo = memoria.get(chave)
     if preco_antigo is None:
         status = "🆕 <b>NOVO ANÚNCIO!</b>"
     elif preco < preco_antigo:
@@ -334,27 +468,31 @@ def processar_carro(carro, mapa_cidades, memoria, nova_memoria):
         status = f"📈 <b>SUBIU!</b> (era {formatar_reais(preco_antigo)})"
     else:
         status = "⚪ Preço mantido"
-    nova_memoria[car_id] = float(preco)
+    nova_memoria[chave] = float(preco)
 
     fipe = obter_fipe(versao, cambio, ano)
     texto_fipe, dif_fipe = avaliar_fipe(preco, fipe)
 
-    nome = html.escape(f"{carro.get('model', 'ETIOS')} {carro.get('version', '')}".strip())
-    km_texto = f"{km:,} km".replace(",", ".") if tem_km else "⚠️ km não informado"
+    ano_fab = anuncio["ano_fab"]
     ano_texto = f"{ano_fab}/{ano}" if ano_fab and ano_fab != ano else f"{ano}"
+    km_texto = f"{km:,} km".replace(",", ".") if tem_km else "⚠️ km não informado"
     cambio_texto = "Automático" if cambio == "AUTOMATICO" else "Manual"
-    vendedor = html.escape(((carro.get("owner") or {}).get("name") or "").title())
+    vendedor = html.escape(anuncio["vendedor"].title()) if anuncio["vendedor"] else ""
+    local = html.escape(formatar_cidade(anuncio["cidade"])) + (f" · {vendedor}" if vendedor else "")
 
     msg = (
         f"{status}\n"
-        f"🚗 <b>{nome}</b> · {cambio_texto}\n"
+        f"🚗 <b>{html.escape(anuncio['titulo'])}</b> · {cambio_texto}\n"
         f"💰 {formatar_reais(preco)} | 📅 {ano_texto}\n"
         f"📊 {texto_fipe}\n"
         f"🛣️ {km_texto}\n"
-        f"📍 {html.escape(cidade_exibicao.title())}" + (f" · {vendedor}" if vendedor else "") + "\n"
-        f"🔗 <a href=\"{html.escape(link, quote=True)}\">Ver anúncio</a>"
+        f"📍 {local}\n"
+        f"🔗 <a href=\"{html.escape(anuncio['link'], quote=True)}\">Ver no {anuncio['fonte']}</a>"
     )
-    return {"msg": msg, "dif_fipe": dif_fipe}
+
+    # Assinatura para não mandar o mesmo carro duas vezes (anunciado nos dois sites)
+    assinatura = (versao, cambio, ano, preco, km if tem_km else None, cidade)
+    return {"msg": msg, "dif_fipe": dif_fipe, "assinatura": assinatura}
 
 
 # ----------------------------------------------------------------------------
@@ -362,42 +500,55 @@ def processar_carro(carro, mapa_cidades, memoria, nova_memoria):
 # ----------------------------------------------------------------------------
 
 def main():
-    print("--- Iniciando Autocarro ---")
+    print("--- Iniciando busca de Etios ---")
 
     memoria = carregar_memoria()
     nova_memoria = memoria.copy()
 
-    try:
-        anuncios, mapa_cidades = buscar_anuncios()
-    except Exception as e:
-        print(f"❌ Erro ao buscar anúncios: {e}")
+    anuncios, fontes_ok, fontes_com_erro = [], [], []
+    for nome, buscar in FONTES:
+        try:
+            anuncios.extend(buscar())
+            fontes_ok.append(nome)
+        except Exception as e:
+            print(f"❌ Erro ao buscar no {nome}: {e}")
+            fontes_com_erro.append(nome)
+
+    if not fontes_ok:
+        print("❌ Nenhuma fonte respondeu.")
         sys.exit(1)
 
-    selecionados = []
-    vistos = set()
-    for carro in anuncios:
-        chave = carro.get("link") or carro.get("offerId")
-        if chave in vistos:
+    selecionados, vistos, assinaturas = [], set(), set()
+    for anuncio in anuncios:
+        if anuncio["chave"] in vistos:
             continue
-        vistos.add(chave)
+        vistos.add(anuncio["chave"])
         try:
-            resultado = processar_carro(carro, mapa_cidades, memoria, nova_memoria)
-            if resultado:
-                selecionados.append(resultado)
+            resultado = processar_anuncio(anuncio, memoria, nova_memoria)
         except Exception as e:
-            print(f"Aviso: anúncio ignorado por erro ({carro.get('link')}): {e}")
+            print(f"Aviso: anúncio ignorado por erro ({anuncio.get('link')}): {e}")
+            continue
+        if not resultado:
+            continue
+        if resultado["assinatura"] in assinaturas:
+            continue  # mesmo carro já veio da outra fonte
+        assinaturas.add(resultado["assinatura"])
+        selecionados.append(resultado)
 
     # Melhores negócios (mais abaixo da FIPE) primeiro
     selecionados.sort(key=lambda r: r["dif_fipe"])
 
     print(f"Baixados: {len(anuncios)} | Para enviar: {len(selecionados)}")
 
-    if selecionados:
+    if selecionados or fontes_com_erro:
         agora = datetime.now(FUSO).strftime("%d/%m %H:%M")
-        enviar_telegram(
+        cabecalho = (
             f"🏁 <b>Relatório Etios:</b> {agora}\n"
-            f"{len(selecionados)} anúncio(s) dentro dos filtros\n{'━' * 20}"
+            f"{len(selecionados)} anúncio(s) dentro dos filtros"
         )
+        if fontes_com_erro:
+            cabecalho += f"\n⚠️ Sem resposta hoje: {', '.join(fontes_com_erro)}"
+        enviar_telegram(f"{cabecalho}\n{'━' * 20}")
         for r in selecionados:
             enviar_telegram(r["msg"])
             time.sleep(1)
