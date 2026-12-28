@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ----------------------------------------------------------------------------
 # Configuração
@@ -81,6 +83,29 @@ HEADERS = {
 }
 
 FUSO = ZoneInfo("America/Sao_Paulo")
+
+# (tempo para conectar, tempo para ler) em segundos
+TIMEOUT_SITE = (20, 40)
+
+
+def criar_sessao():
+    """Sessão com novas tentativas: o Autocarro às vezes demora a aceitar
+    conexões vindas dos servidores do GitHub Actions."""
+    retry = Retry(
+        total=5,
+        connect=5,
+        read=3,
+        backoff_factor=5,  # espera 5s, 10s, 20s, 40s... entre as tentativas
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=("GET",),
+    )
+    sessao = requests.Session()
+    sessao.mount("https://", HTTPAdapter(max_retries=retry))
+    sessao.headers.update(HEADERS)
+    return sessao
+
+
+SESSAO = criar_sessao()
 
 
 # ----------------------------------------------------------------------------
@@ -225,7 +250,7 @@ def salvar_memoria(dados):
 
 def baixar_pagina(pagina):
     url = URL_BUSCA if pagina == 1 else f"{URL_BUSCA}&page={pagina}"
-    response = requests.get(url, headers=HEADERS, timeout=30)
+    response = SESSAO.get(url, timeout=TIMEOUT_SITE)
     response.raise_for_status()
 
     soup = BeautifulSoup(response.content, "html.parser")
