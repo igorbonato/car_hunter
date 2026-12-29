@@ -27,7 +27,7 @@ BASE_CARROSNASERRA = "https://www.carrosnaserra.com.br"
 URL_CARROSNASERRA = BASE_CARROSNASERRA + "/busca/{termo}"
 
 MAX_PAGINAS = 30
-KM_MAX = 140000
+KM_MAX = 150000
 
 # Diferença em relação à FIPE para marcar como abaixo/acima.
 FIPE_MARGEM = 0.05
@@ -45,6 +45,22 @@ CIDADES_PERMITIDAS = {
 }
 
 URL_FIPE = "https://fipe.parallelum.com.br/api/v2/cars/{codigo}/years/{ano}-5"
+
+# ----------------------------------------------------------------------------
+# Nota de 0 a 10 de cada anúncio (média ponderada dos critérios abaixo).
+# Os pesos não precisam somar 1; o cálculo normaliza.
+# ----------------------------------------------------------------------------
+
+PESOS_NOTA = {
+    "preco": 0.40,    # preço em relação à FIPE
+    "km_ano": 0.25,   # km rodado por ano de uso (indica como o carro foi usado)
+    "ano": 0.15,      # quanto mais novo dentro da faixa buscada, melhor
+    "km": 0.10,       # km total
+    "versao": 0.10,   # versão mais completa
+}
+
+# Nota usada quando o anúncio não informa o km (penaliza anúncio incompleto)
+NOTA_SEM_KM = 3.0
 
 # ----------------------------------------------------------------------------
 # Modelos monitorados
@@ -69,6 +85,7 @@ MODELOS = {
         "preco_max": {"MANUAL": 50000, "AUTOMATICO": 60000},
         "couro": None,
         "couro_de_fabrica": (),
+        "nota_versao": {"PLATINUM": 10, "XLS": 8, "XS": 5},
         "codigos_fipe": {
             ("XLS", "MANUAL"): "002127-0",
             ("XS", "MANUAL"): "002126-1",
@@ -91,13 +108,14 @@ MODELOS = {
         "marca": "HONDA",
         "busca_autocarro": "city",
         "busca_carrosnaserra": "city",
-        "ano_min": 2013,  # troque para 2012 para incluir o City EXL 2012
+        "ano_min": 2012,  # troque para 2012 para incluir o City EXL 2012
         "versoes": ("EXL", "EX"),
         "so_sedan": False,
         "excluir": ("HATCHBACK", "HATCH"),
         "preco_max": {"AUTOMATICO": 60000},
         "couro": "exigir",
         "couro_de_fabrica": ("EXL",),
+        "nota_versao": {"EXL": 10, "EX": 8},
         "codigos_fipe": {
             ("EXL", "AUTOMATICO"): "014063-5",
             ("EX", "AUTOMATICO"): "014061-9",
@@ -251,6 +269,68 @@ def avaliar_fipe(preco, fipe):
     else:
         texto = f"✅ Na FIPE ({formatar_reais(fipe)})"
     return texto, dif
+
+
+# ----------------------------------------------------------------------------
+# Nota do anúncio
+# ----------------------------------------------------------------------------
+
+def _interpolar(valor, pontos):
+    """Nota por faixas: pontos = [(valor, nota), ...] em ordem crescente de valor.
+    Entre dois pontos a nota é proporcional; fora da faixa, fica no extremo."""
+    if valor <= pontos[0][0]:
+        return float(pontos[0][1])
+    for (x0, n0), (x1, n1) in zip(pontos, pontos[1:]):
+        if valor <= x1:
+            return n0 + (n1 - n0) * (valor - x0) / (x1 - x0)
+    return float(pontos[-1][1])
+
+
+def calcular_nota(cfg, versao, preco, fipe, ano, km, tem_km):
+    """Retorna (nota final de 0 a 10, dict com a nota de cada critério)."""
+    partes = {}
+
+    # Preço: 15% abaixo da FIPE = 10 | na FIPE = 6 | 15% acima = 0
+    if fipe:
+        dif = (preco - fipe) / fipe
+        partes["preco"] = _interpolar(dif, [(-0.15, 10), (0.0, 6), (0.15, 0)])
+    else:
+        partes["preco"] = 5.0
+
+    # Ano: ano mínimo da busca = 4 | 4 anos mais novo ou mais = 10
+    partes["ano"] = _interpolar(ano, [(cfg["ano_min"], 4), (cfg["ano_min"] + 4, 10)])
+
+    if tem_km:
+        idade = max(1, datetime.now(FUSO).year - ano)
+        # Km por ano: até 8 mil = 10 | 12 mil = 6 | 20 mil ou mais = 0
+        partes["km_ano"] = _interpolar(km / idade, [(8000, 10), (12000, 6), (20000, 0)])
+        # Km total: até 60 mil = 10 | no limite (KM_MAX) = 0
+        partes["km"] = _interpolar(km, [(60000, 10), (KM_MAX, 0)])
+    else:
+        partes["km_ano"] = NOTA_SEM_KM
+        partes["km"] = NOTA_SEM_KM
+
+    partes["versao"] = float(cfg.get("nota_versao", {}).get(versao, 5))
+
+    soma_pesos = sum(PESOS_NOTA.values())
+    nota = sum(partes[k] * PESOS_NOTA[k] for k in PESOS_NOTA) / soma_pesos
+    return round(nota, 1), partes
+
+
+def formatar_nota(nota, partes):
+    if nota >= 8:
+        selo = "🏆"
+    elif nota >= 6.5:
+        selo = "⭐"
+    elif nota >= 5:
+        selo = "🔸"
+    else:
+        selo = "🔻"
+    detalhe = " · ".join(
+        f"{rotulo} {partes[chave]:.0f}"
+        for chave, rotulo in (("preco", "preço"), ("km_ano", "km/ano"), ("ano", "ano"), ("km", "km"), ("versao", "versão"))
+    )
+    return f"{selo} <b>Nota {nota:.1f}/10</b> ({detalhe})"
 
 
 # ----------------------------------------------------------------------------
@@ -550,6 +630,7 @@ def processar_anuncio(anuncio, memoria, nova_memoria):
 
     fipe = obter_fipe(cfg, versao, cambio, ano)
     texto_fipe, dif_fipe = avaliar_fipe(preco, fipe)
+    nota, partes_nota = calcular_nota(cfg, versao, preco, fipe, ano, km, tem_km)
 
     ano_fab = anuncio["ano_fab"]
     ano_texto = f"{ano_fab}/{ano}" if ano_fab and ano_fab != ano else f"{ano}"
@@ -563,6 +644,7 @@ def processar_anuncio(anuncio, memoria, nova_memoria):
 
     linhas = [
         status,
+        formatar_nota(nota, partes_nota),
         f"🚗 <b>{html.escape(titulo)}</b>{sufixo_cambio}",
         f"💰 {formatar_reais(preco)} | 📅 {ano_texto}",
         f"📊 {texto_fipe}",
@@ -577,7 +659,8 @@ def processar_anuncio(anuncio, memoria, nova_memoria):
 
     # Assinatura para não mandar o mesmo carro duas vezes (anunciado nos dois sites)
     assinatura = (anuncio["modelo"], versao, cambio, ano, preco, km if tem_km else None, cidade)
-    return {"msg": "\n".join(linhas), "dif_fipe": dif_fipe, "assinatura": assinatura, "modelo": anuncio["modelo"]}
+    return {"msg": "\n".join(linhas), "nota": nota, "dif_fipe": dif_fipe,
+            "assinatura": assinatura, "modelo": anuncio["modelo"]}
 
 
 # ----------------------------------------------------------------------------
@@ -621,8 +704,8 @@ def main():
         assinaturas.add(resultado["assinatura"])
         selecionados.append(resultado)
 
-    # Melhores negócios (mais abaixo da FIPE) primeiro
-    selecionados.sort(key=lambda r: r["dif_fipe"])
+    # Maior nota primeiro (empate: mais abaixo da FIPE)
+    selecionados.sort(key=lambda r: (-r["nota"], r["dif_fipe"]))
 
     print(f"Baixados: {len(anuncios)} | Para enviar: {len(selecionados)}")
 
